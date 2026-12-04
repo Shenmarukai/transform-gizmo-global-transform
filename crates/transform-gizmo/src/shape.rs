@@ -37,7 +37,19 @@ impl ShapeBuilder {
         );
 
         let mut mesh = Mesh::default();
+
         tessellator.tessellate_shape(shape, &mut mesh);
+
+        // Safety net: a degenerate input (collinear polygon, sub-pixel arc)
+        // can still yield non-finite vertices from the tessellator; never
+        // propagate a poisoned mesh to the renderer.
+        if mesh
+            .vertices
+            .iter()
+            .any(|v| !v.pos.x.is_finite() || !v.pos.y.is_finite())
+        {
+            return Mesh::default();
+        }
 
         mesh.texture_id = TextureId::default();
         mesh
@@ -47,6 +59,12 @@ impl ShapeBuilder {
         let angle = f64::clamp(end_angle - start_angle, -TAU, TAU);
 
         let step_count = steps(angle);
+        // A zero (or sub-step) span has no drawable arc; computing a step
+        // size from it would divide by zero and produce NaN points, which
+        // panic epaint's tessellator.
+        if step_count < 2 {
+            return Vec::new();
+        }
         let mut points = Vec::with_capacity(step_count);
 
         let step_size = angle / (step_count - 1) as f64;
@@ -72,6 +90,18 @@ impl ShapeBuilder {
         stroke: impl Into<Stroke>,
     ) -> Mesh {
         let mut points = self.arc_points(radius, start_angle, end_angle);
+
+        // A collapsed screen-space radius (sub-pixel ring) projects every arc
+        // point to the same pixel; epaint's stroke_path would normalize a
+        // zero-length segment and NaN the mesh. Dedupe before drawing.
+        points.dedup();
+
+        if points.len() < 2 {
+            // Degenerate arc (edge-on ring or zero span): nothing to draw.
+            // Feeding fewer than two points to epaint would normalize a
+            // zero-length segment and panic the tessellator with NaN.
+            return Mesh::default();
+        }
 
         let closed = points
             .first()
@@ -99,6 +129,14 @@ impl ShapeBuilder {
     ) -> Mesh {
         let mut points = self.arc_points(radius, 0.0, TAU);
         points.pop();
+        points.dedup();
+
+        if points.len() < 3 {
+            // Degenerate (collapsed) circle: a polygon with fewer than
+            // three distinct points cannot be drawn and would NaN the
+            // tessellator.
+            return Mesh::default();
+        }
 
         self.tessellate_shape(Shape::convex_polygon(points, color, stroke.into()))
     }
@@ -114,6 +152,11 @@ impl ShapeBuilder {
             }
         }
 
+        if points[0] == points[1] {
+            // Zero-length segment: normalizing it would produce NaN.
+            return Mesh::default();
+        }
+
         self.tessellate_shape(Shape::LineSegment {
             points,
             stroke: stroke.into(),
@@ -126,6 +169,10 @@ impl ShapeBuilder {
         let arrow_end = world_to_screen(self.viewport, self.mvp, to);
 
         self.tessellate_shape(if let Some((start, end)) = arrow_start.zip(arrow_end) {
+            if start == end {
+                // Zero-length arrow: normalizing (end - start) would NaN.
+                return Mesh::default();
+            }
             let cross = (end - start).normalized().rot90() * stroke.width / 2.0;
 
             Shape::convex_polygon(
@@ -157,10 +204,16 @@ impl ShapeBuilder {
     }
 
     pub(crate) fn polyline(&self, points: &[DVec3], stroke: impl Into<PathStroke>) -> Mesh {
-        let points = points
+        let mut points = points
             .iter()
             .filter_map(|pos| world_to_screen(self.viewport, self.mvp, *pos))
+            .filter(|pos| pos.x.is_finite() && pos.y.is_finite())
             .collect::<Vec<_>>();
+
+        // epaint's stroke_path normalizes each segment: a consecutive pair
+        // of identical points produces a NaN normal which panics the
+        // tessellator in debug builds and corrupts meshes in release.
+        points.dedup();
 
         self.tessellate_shape(if points.len() > 1 {
             Shape::line(points, stroke)
@@ -210,10 +263,18 @@ impl ShapeBuilder {
             cos_angle = new_cos;
         }
 
-        let points = points
+        let mut points = points
             .into_iter()
             .filter_map(|point| self.vec3_to_pos2(point))
             .collect::<Vec<_>>();
+
+        // Degenerate sectors (collapsed radius, sub-pixel spans) must not
+        // reach the tessellator as polygons with repeated vertices.
+        points.dedup();
+
+        if points.len() < 3 {
+            return Mesh::default();
+        }
 
         self.tessellate_shape(Shape::convex_polygon(points, fill, stroke))
     }

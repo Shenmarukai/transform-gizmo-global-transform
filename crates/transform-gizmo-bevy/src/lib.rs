@@ -540,7 +540,7 @@ pub fn update_gizmos(
 
         let is_focused = gizmo.is_focused();
 
-        gizmo_target.is_active = gizmo_result.is_some();
+                gizmo_target.is_active = gizmo_result.is_some();
         gizmo_target.is_focused = is_focused;
 
         if let Some((_, updated_targets)) = &gizmo_result {
@@ -611,6 +611,21 @@ fn draw_gizmos(
 ) {
     for (gizmo_uuid, gizmo) in &gizmo_storage.gizmos {
         let draw_data = gizmo.draw();
+
+        // NaN watchdog: never hand non-finite vertices to the render assets;
+        // a degenerate gizmo configuration (edge-on rings, degenerate scale)
+        // must degrade to an invisible gizmo for the frame, not kill the
+        // render pipeline.
+        if draw_data
+            .vertices
+            .iter()
+            .any(|vert| !vert[0].is_finite() || !vert[1].is_finite())
+        {
+            bevy_log::warn!(
+                "gizmo {gizmo_uuid} produced non-finite draw vertices; skipping its draw this frame"
+            );
+            continue;
+        }
 
         let mut bevy_draw_data = render::GizmoDrawData::default();
 
