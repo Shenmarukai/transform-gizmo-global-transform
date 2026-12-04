@@ -3,14 +3,15 @@
 
 use bevy::color::palettes::css::LIME;
 use bevy::prelude::*;
+use bevy::picking::events::PointerOver;
 use transform_gizmo_bevy::{TransformGizmoPlugin, *};
 
 fn main() {
     App::new()
         .add_plugins((DefaultPlugins, TransformGizmoPlugin))
         .add_systems(Startup, setup)
-        .add_observer(|trigger: On<Pointer<Over>>| {
-            info!("Moved over: {}", trigger.entity);
+        .add_observer(|event: On<PointerOver>| {
+            info!("Moved over: {}", event.entity);
         })
         .run();
 }

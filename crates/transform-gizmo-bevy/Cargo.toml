@@ -35,6 +35,7 @@ bevy_utils.workspace = true
 bevy_platform.workspace = true
 bevy_pbr.workspace = true
 bevy_ecs.workspace = true
+bevy_extract.workspace = true
 bevy_log.workspace = true
 bevy_window.workspace = true
 bevy_transform.workspace = true
