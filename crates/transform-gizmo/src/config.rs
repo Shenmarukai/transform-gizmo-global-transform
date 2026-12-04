@@ -228,7 +228,10 @@ impl PreparedGizmoConfig {
             -1.0,
         );
 
-        self.focus_distance = self.scale_factor * (self.config.visuals.stroke_width / 2.0 + 5.0);
+        // Pick tolerance for rings/arrows: generous, because a narrow band
+        // makes grabs silently fail (the gizmo looks grabbable but the pick
+        // rejects slightly-off presses).
+        self.focus_distance = self.scale_factor * (self.config.visuals.stroke_width / 2.0 + 15.0);
 
         self.eye_to_model_dir = (gizmo_view_near - self.translation).normalize_or_zero();
     }

@@ -249,3 +249,111 @@ fn rotation_drag_local_orientation_stays_finite() {
 
     assert!( failures.is_empty(), "non-finite values found:\n{}", failures.join( "\n" ) );
 }
+
+#[test]
+fn free_entity_rotation_keeps_accumulating() {
+    // Models the app's BASE entity: no FK pinning, so the gizmo's write-back
+    // result is fed back as the next frame's target (root entity: local ==
+    // global). The user circles the ring continuously; the rotation must
+    // accumulate monotonically - it must never stall.
+    let view = || {
+        let _ = ();
+        matrix_from( &look_at( [ 0.0, 300.0, 600.0 ], [ 0.0, 100.0, 0.0 ] ) )
+    };
+    let proj = || matrix_from( &perspective( 45.0_f64.to_radians(), 751.0 / 2130.0, 0.1, 5000.0 ) );
+
+    let mut gizmo = Gizmo::new( config_for( view(), proj() ) );
+
+    let mut target = Transform {
+        translation: [ 0.0, 105.0, 0.0 ].into(),
+        rotation: mint::Quaternion::<f64>::from([ 0.0, 0.0, 0.0, 1.0 ]),
+        scale: [ 1.0, 1.0, 1.0 ].into(),
+    };
+
+    let center = ( 375.0_f64, 1100.0_f64 );
+    let radius = 90.0_f64;
+
+    // Locate a radius where a press actually ENGAGES the strict pick
+    // (pick_preview is a looser hover test and can miss the torus).
+    let cursor_at = | r: f64, ang: f64 | ( ( center.0 + r * ang.cos() ) as f32, ( center.1 + r * ang.sin() ) as f32 );
+    let mut ring_radius = None;
+    let mut r = 20.0_f64;
+    'probe: while r < 200.0 {
+        let mut probe = Gizmo::new( config_for( view(), proj() ) );
+        let pt = [ target ];
+        let _ = probe.update( GizmoInteraction { cursor_pos: cursor_at( r, 0.0 ), hovered: false, drag_started: false, dragging: false }, &pt );
+        let _ = probe.update( GizmoInteraction { cursor_pos: cursor_at( r, 0.0 ), hovered: true, drag_started: false, dragging: false }, &pt );
+        let _ = probe.update( GizmoInteraction { cursor_pos: cursor_at( r, 0.0 ), hovered: true, drag_started: true, dragging: true }, &pt );
+        let engaged = probe.update( GizmoInteraction { cursor_pos: cursor_at( r, 0.05 ), hovered: true, drag_started: false, dragging: true }, &pt ).is_some();
+        if engaged { ring_radius = Some( r ); break 'probe; }
+        r += 2.0;
+    }
+    let Some( radius ) = ring_radius else {
+        panic!( "no grab radius engaged a drag between 20 and 200 px" );
+    };
+    println!( "engaged ring radius = {radius}" );
+
+    // Grab the right side of the ring (screen +x from center).
+    let mut grab_ang = 0.0_f64;
+    let cursor = | ang: f64 | ( ( center.0 + radius * ang.cos() ) as f32, ( center.1 + radius * ang.sin() ) as f32 );
+
+    let mut t = [ target ];
+    let _ = gizmo.update(
+        GizmoInteraction { cursor_pos: cursor( grab_ang ), hovered: false, drag_started: false, dragging: false },
+        &t,
+    );
+    let _ = gizmo.update(
+        GizmoInteraction { cursor_pos: cursor( grab_ang ), hovered: true, drag_started: false, dragging: false },
+        &t,
+    );
+    let _ = gizmo.update(
+        GizmoInteraction { cursor_pos: cursor( grab_ang ), hovered: true, drag_started: true, dragging: true },
+        &t,
+    );
+
+    let mut accumulated = 0.0_f64;
+    let mut stalls = Vec::new();
+    for frame in 0..240 {
+        grab_ang += std::f64::consts::TAU / 120.0; // one full circle per 120 frames
+        let result = gizmo.update(
+            GizmoInteraction { cursor_pos: cursor( grab_ang ), hovered: true, drag_started: false, dragging: true },
+            &t,
+        );
+
+        let Some( ( res, updated ) ) = result else {
+            stalls.push( format!( "frame {frame}: no result" ) );
+            continue;
+        };
+
+        // Feed the result back like the app's write-back for a free root and
+        // measure the PER-FRAME delta (new * old^-1), not the total rotation.
+        let new_target = updated[0];
+        let old = t[0].rotation;
+        let inv_old = mint::Quaternion::<f64>::from([ -old.v.x, -old.v.y, -old.v.z, old.s ]);
+        let q = quat_mul( &new_target.rotation, &inv_old );
+        let ( axis, angle ) = {
+            let v = [ q.v.x, q.v.y, q.v.z ];
+            let s = q.s;
+            let norm = ( v[0] * v[0] + v[1] * v[1] + v[2] * v[2] ).sqrt();
+            if norm < 1e-12 { ( [ 0.0, 1.0, 0.0 ], 0.0 ) } else {
+                let angle = 2.0 * norm.atan2( s );
+                ( [ v[0] / norm, v[1] / norm, v[2] / norm ], angle )
+            }
+        };
+        let _ = axis;
+        accumulated += angle;
+        t = [ new_target ];
+
+        if frame % 60 == 0 {
+            println!( "frame {frame}: accumulated={:.1} deg", accumulated.to_degrees() );
+        }
+        let _ = res;
+    }
+
+    // Two full cursor circles (240 frames) must accumulate a comparable
+    // rotation; stalling (accumulated far below expected, or result None)
+    // reproduces "the base stops rotating".
+    println!( "TOTAL accumulated: {:.1} deg", accumulated.to_degrees() );
+    assert!( accumulated.abs() > 6.0, "rotation stalled: accumulated only {:.1} deg over two full cursor circles; stalls: {:?}", accumulated.to_degrees(), stalls.iter().take(4).collect::<Vec<_>>() );
+    assert!( stalls.is_empty(), "drag produced no result in {} frames: {:?}", stalls.len(), &stalls[..stalls.len().min(4)] );
+}
