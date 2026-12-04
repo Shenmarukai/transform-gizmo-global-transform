@@ -67,6 +67,12 @@ const GIZMO_GROUP_UUID: Uuid = Uuid::from_u128(0x_1c90_3d44_0152_45e1_b1c9_889a_
 /// entities' transforms (position, rotation, scale) visually.
 pub struct TransformGizmoPlugin;
 
+/// Public schedule set around the gizmo's per-frame update, so applications
+/// can order their own systems after it (e.g. forward kinematics that
+/// override the gizmo's write-back for constrained entities).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TransformGizmoUpdateSet;
+
 impl Plugin for TransformGizmoPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<render::GizmoDrawData>()
@@ -77,7 +83,13 @@ impl Plugin for TransformGizmoPlugin {
             .add_plugins(TransformGizmoRenderPlugin)
             .add_systems(
                 Last,
-                (handle_hotkeys, update_gizmos, draw_gizmos, cleanup_old_data).chain(),
+                (
+                    handle_hotkeys,
+                    update_gizmos.in_set(TransformGizmoUpdateSet),
+                    draw_gizmos,
+                    cleanup_old_data,
+                )
+                    .chain(),
             );
 
         #[cfg(feature = "gizmo_picking_backend")]
@@ -218,15 +230,15 @@ impl GizmoTarget {
         self.is_focused
     }
 
+    /// The result of the most recent gizmo interaction that affected this
+    /// entity, present only while a gizmo is dragging this target.
+    pub fn latest_result(&self) -> Option<&GizmoResult> {
+        self.latest_result.as_ref()
+    }
+
     /// Whether the gizmo is currently being interacted with.
     pub fn is_active(&self) -> bool {
         self.is_active
-    }
-
-    /// This gets replaced with the result of the most recent
-    /// gizmo interaction that affected this entity.
-    pub fn latest_result(&self) -> Option<GizmoResult> {
-        self.latest_result
     }
 }
 
@@ -377,7 +389,7 @@ pub struct GizmoDragStarted;
 pub struct GizmoDragging;
 
 #[allow(clippy::too_many_arguments)]
-fn update_gizmos(
+pub fn update_gizmos(
     q_window: Query<&Window, With<PrimaryWindow>>,
     q_gizmo_camera: Query<(&Camera, &GlobalTransform), With<GizmoCamera>>,
     mut q_targets: Query<(Entity, &mut Transform, &mut GlobalTransform, &mut GizmoTarget), Without<GizmoCamera>>,
