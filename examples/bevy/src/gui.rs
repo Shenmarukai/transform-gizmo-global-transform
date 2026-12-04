@@ -1,15 +1,16 @@
 use bevy::{math::DQuat, prelude::*};
 use bevy_egui::{
-    egui::{self, Layout, RichText, Widget},
-    EguiContexts, EguiPlugin,
+    EguiContexts, EguiPlugin, EguiPrimaryContextPass,
+    egui::{self, LayerId, Layout, RichText, Ui, UiBuilder, Widget},
 };
 use transform_gizmo_bevy::{config::TransformPivotPoint, prelude::*};
 
 pub struct GuiPlugin;
 
 impl Plugin for GuiPlugin {
-    fn build(&self, app: &mut bevy::prelude::App) {
-        app.add_plugins(EguiPlugin).add_systems(Update, update_ui);
+    fn build(&self, app: &mut App) {
+        app.add_plugins(EguiPlugin::default())
+            .add_systems(EguiPrimaryContextPass, update_ui);
     }
 }
 
@@ -18,18 +19,33 @@ fn update_ui(
     mut gizmo_options: ResMut<GizmoOptions>,
     gizmo_targets: Query<&GizmoTarget>,
 ) {
-    egui::SidePanel::left("options").show(contexts.ctx_mut(), |ui| {
+    let context = contexts.ctx_mut().unwrap();
+    let mut viewport_ui = Ui::new(
+        context.clone(),
+        "viewport".into(),
+        UiBuilder::new()
+            .layer_id(LayerId::background())
+            .max_rect(context.viewport_rect()),
+    );
+    let options_panel = egui::Panel::left("options").show(&mut viewport_ui, |ui| {
         draw_options(ui, &mut gizmo_options);
     });
 
-    egui::CentralPanel::default()
-        .frame(egui::Frame::none())
-        .show(contexts.ctx_mut(), |ui| {
-            let latest_gizmo_result = gizmo_targets
-                .iter()
-                .find_map(|target| target.latest_result());
+    egui::Area::new("gizmo_result".into())
+        .interactable(false)
+        .movable(false)
+        .anchor(
+            egui::Align2::LEFT_TOP,
+            options_panel.response.rect.right_top().to_vec2(),
+        )
+        .show(context, |ui| {
+            ui.allocate_ui(ui.ctx().content_rect().size(), |ui| {
+                let latest_gizmo_result = gizmo_targets
+                    .iter()
+                    .find_map(|target| target.latest_result());
 
-            draw_gizmo_result(ui, latest_gizmo_result);
+                draw_gizmo_result(ui, latest_gizmo_result);
+            });
         });
 }
 
@@ -71,8 +87,8 @@ fn draw_gizmo_result(ui: &mut egui::Ui, gizmo_result: Option<GizmoResult>) {
             }
         };
 
-        egui::Frame::none()
-            .outer_margin(egui::Margin::same(10.0))
+        egui::Frame::new()
+            .outer_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.label(text);
             });
@@ -152,7 +168,7 @@ fn draw_options(ui: &mut egui::Ui, gizmo_options: &mut GizmoOptions) {
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Orientation");
-            egui::ComboBox::from_id_source("orientation_cb")
+            egui::ComboBox::from_id_salt("orientation_cb")
                 .selected_text(format!("{:?}", gizmo_options.gizmo_orientation))
                 .show_ui(ui, |ui| {
                     for orientation in [GizmoOrientation::Global, GizmoOrientation::Local] {
@@ -166,7 +182,7 @@ fn draw_options(ui: &mut egui::Ui, gizmo_options: &mut GizmoOptions) {
             ui.end_row();
 
             ui.label("Pivot point");
-            egui::ComboBox::from_id_source("pivot_cb")
+            egui::ComboBox::from_id_salt("pivot_cb")
                 .selected_text(format!("{:?}", gizmo_options.pivot_point))
                 .show_ui(ui, |ui| {
                     for pivot_point in [

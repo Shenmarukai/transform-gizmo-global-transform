@@ -5,7 +5,7 @@ use std::ops::Deref;
 
 use enum_dispatch::enum_dispatch;
 
-use crate::{config::PreparedGizmoConfig, gizmo::Ray, GizmoDrawData, GizmoResult};
+use crate::{GizmoDrawData, GizmoResult, config::PreparedGizmoConfig, gizmo::Ray};
 
 pub(crate) use arcball::ArcballSubGizmo;
 pub(crate) use rotation::RotationSubGizmo;
@@ -49,11 +49,13 @@ pub(crate) trait SubGizmoControl {
     fn update(&mut self, ray: Ray) -> Option<GizmoResult>;
     /// Draw the subgizmo.
     fn draw(&self) -> GizmoDrawData;
+    fn pick_preview(&self, ray: Ray) -> bool;
 }
 
 pub(crate) trait SubGizmoKind: 'static {
     type Params: Debug + Copy + Hash;
     type State: Debug + Copy + Clone + Send + Sync + Default + 'static;
+    type PickPreview: Picked + 'static;
 
     fn pick(subgizmo: &mut SubGizmoConfig<Self>, ray: Ray) -> Option<f64>
     where
@@ -64,6 +66,14 @@ pub(crate) trait SubGizmoKind: 'static {
     fn draw(subgizmo: &SubGizmoConfig<Self>) -> GizmoDrawData
     where
         Self: Sized;
+
+    fn pick_preview(subgizmo: &SubGizmoConfig<Self>, ray: Ray) -> Self::PickPreview
+    where
+        Self: Sized;
+}
+
+pub trait Picked {
+    fn picked(&self) -> bool;
 }
 
 #[derive(Clone, Debug)]
@@ -78,9 +88,6 @@ pub(crate) struct SubGizmoConfig<T: SubGizmoKind> {
     pub(crate) focused: bool,
     /// Whether this subgizmo is active this frame
     pub(crate) active: bool,
-    /// Opacity of the subgizmo for this frame.
-    /// A fully invisible subgizmo cannot be interacted with.
-    pub(crate) opacity: f32,
     /// Implementation-specific state of the subgizmo.
     pub(crate) state: T::State,
 }
@@ -109,7 +116,6 @@ where
             config,
             focused: false,
             active: false,
-            opacity: 0.0,
             state: Default::default(),
         }
     }
@@ -152,5 +158,9 @@ where
 
     fn draw(&self) -> GizmoDrawData {
         T::draw(self)
+    }
+
+    fn pick_preview(&self, ray: Ray) -> bool {
+        T::pick_preview(self, ray).picked()
     }
 }

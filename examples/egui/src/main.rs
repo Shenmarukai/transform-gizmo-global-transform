@@ -1,4 +1,4 @@
-use eframe::{egui, NativeOptions};
+use eframe::{NativeOptions, egui};
 use transform_gizmo_egui::math::{DQuat, Transform};
 use transform_gizmo_egui::{
     math::{DMat4, DVec3},
@@ -116,7 +116,7 @@ impl ExampleApp {
             .num_columns(2)
             .show(ui, |ui| {
                 ui.label("Modes");
-                egui::ComboBox::from_id_source("mode_cb")
+                egui::ComboBox::from_id_salt("mode_cb")
                     .selected_text(format!("{}", self.gizmo_modes.len()))
                     .show_ui(ui, |ui| {
                         for mode in GizmoMode::all() {
@@ -132,7 +132,7 @@ impl ExampleApp {
                 ui.end_row();
 
                 ui.label("Orientation");
-                egui::ComboBox::from_id_source("orientation_cb")
+                egui::ComboBox::from_id_salt("orientation_cb")
                     .selected_text(format!("{:?}", self.gizmo_orientation))
                     .show_ui(ui, |ui| {
                         for orientation in [GizmoOrientation::Global, GizmoOrientation::Local] {
@@ -149,16 +149,14 @@ impl ExampleApp {
 }
 
 impl eframe::App for ExampleApp {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        egui::SidePanel::left("options_panel").show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::left("options_panel").show(ui, |ui| {
             self.draw_options(ui);
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             self.draw_gizmo(ui);
         });
-
-        ctx.request_repaint();
     }
 }
 

@@ -3,20 +3,20 @@ use emath::Pos2;
 use enumset::EnumSet;
 use std::ops::{Add, AddAssign, Sub};
 
+use crate::GizmoOrientation;
 use crate::config::{
     GizmoConfig, GizmoDirection, GizmoMode, PreparedGizmoConfig, TransformPivotPoint,
 };
-use crate::math::{screen_to_world, Transform};
-use crate::GizmoOrientation;
+use crate::math::{Transform, screen_to_world};
 use epaint::Mesh;
-use glam::{DQuat, DVec3};
+use glam::{DMat4, DQuat, DVec3};
 
 use crate::subgizmo::rotation::RotationParams;
 use crate::subgizmo::scale::ScaleParams;
 use crate::subgizmo::translation::TranslationParams;
 use crate::subgizmo::{
-    common::TransformKind, ArcballSubGizmo, RotationSubGizmo, ScaleSubGizmo, SubGizmo,
-    SubGizmoControl, TranslationSubGizmo,
+    ArcballSubGizmo, RotationSubGizmo, ScaleSubGizmo, SubGizmo, SubGizmoControl,
+    TranslationSubGizmo, common::TransformKind,
 };
 
 /// A 3D transformation gizmo.
@@ -81,10 +81,12 @@ impl Gizmo {
     /// # let cursor_pos = Default::default();
     /// # let drag_started = true;
     /// # let dragging = true;
+    /// # let hovered = true;
     /// # let mut transforms = vec![];
     ///
     /// let interaction = GizmoInteraction {
     ///     cursor_pos,
+    ///     hovered,
     ///     drag_started,
     ///     dragging
     /// };
@@ -130,16 +132,17 @@ impl Gizmo {
 
         // If there is no active subgizmo, find which one of them
         // is under the mouse pointer, if any.
-        if self.active_subgizmo_id.is_none() {
-            if let Some(subgizmo) = self.pick_subgizmo(pointer_ray) {
-                subgizmo.set_focused(true);
+        if self.active_subgizmo_id.is_none()
+            && interaction.hovered
+            && let Some(subgizmo) = self.pick_subgizmo(pointer_ray)
+        {
+            subgizmo.set_focused(true);
 
-                // If we started dragging from one of the subgizmos, mark it as active.
-                if interaction.drag_started || force_active {
-                    self.active_subgizmo_id = Some(subgizmo.id());
-                    self.target_start_transforms = targets.to_vec();
-                    self.gizmo_start_transform = self.config.as_transform();
-                }
+            // If we started dragging from one of the subgizmos, mark it as active.
+            if interaction.drag_started || force_active {
+                self.active_subgizmo_id = Some(subgizmo.id());
+                self.target_start_transforms = targets.to_vec();
+                self.gizmo_start_transform = self.config.as_transform();
             }
         }
 
@@ -195,6 +198,12 @@ impl Gizmo {
         draw_data
     }
 
+    /// Checks all sub-gizmos for intersections with the cursor. If there is one, return true.
+    pub fn pick_preview(&self, cursor_pos: (f32, f32)) -> bool {
+        let pointer_ray = self.pointer_ray(Pos2::from(cursor_pos));
+        self.subgizmos.iter().any(|x| x.pick_preview(pointer_ray))
+    }
+
     fn active_subgizmo_mut(&mut self) -> Option<&mut SubGizmo> {
         self.active_subgizmo_id.and_then(|id| {
             self.subgizmos
@@ -223,7 +232,7 @@ impl Gizmo {
                     self.update_translation(delta, transform, start_transform)
                 }
                 GizmoResult::Scale { total } => {
-                    Self::update_scale(transform, start_transform, total)
+                    self.update_scale(transform, start_transform, total)
                 }
                 GizmoResult::Arcball { delta, total: _ } => {
                     self.update_rotation_quat(transform, delta.into())
@@ -241,7 +250,7 @@ impl Gizmo {
     ) -> Transform {
         let axis = match self.config.orientation() {
             GizmoOrientation::Local if !is_view_axis => {
-                DQuat::from(transform.rotation) * DVec3::from(axis)
+                (DQuat::from(transform.rotation) * DVec3::from(axis)).normalize()
             }
             _ => DVec3::from(axis),
         };
@@ -259,9 +268,11 @@ impl Gizmo {
             TransformPivotPoint::IndividualOrigins => transform.translation,
         };
 
+        let new_rotation = (delta * DQuat::from(transform.rotation)).normalize();
+
         Transform {
             scale: transform.scale,
-            rotation: (delta * DQuat::from(transform.rotation)).into(),
+            rotation: new_rotation.into(),
             translation,
         }
     }
@@ -285,14 +296,28 @@ impl Gizmo {
     }
 
     fn update_scale(
+        &self,
         transform: &Transform,
         start_transform: &Transform,
         scale: mint::Vector3<f64>,
     ) -> Transform {
+        let new_scale = match self.config.orientation() {
+            GizmoOrientation::Global => {
+                let scaled_transform_mat = DMat4::from_scale(scale.into())
+                    * DMat4::from_scale_rotation_translation(
+                        DVec3::from(start_transform.scale),
+                        DQuat::from(start_transform.rotation),
+                        DVec3::from(start_transform.translation),
+                    );
+                let (scale, _, _) = scaled_transform_mat.to_scale_rotation_translation();
+                scale
+            }
+            GizmoOrientation::Local => DVec3::from(start_transform.scale) * DVec3::from(scale),
+        };
+
         Transform {
-            scale: (DVec3::from(start_transform.scale) * DVec3::from(scale)).into(),
-            rotation: transform.rotation,
-            translation: transform.translation,
+            scale: new_scale.into(),
+            ..*transform
         }
     }
 
@@ -307,6 +332,7 @@ impl Gizmo {
     }
 
     /// Picks the subgizmo that is closest to the given world space ray.
+    #[allow(clippy::manual_inspect)]
     fn pick_subgizmo(&mut self, ray: Ray) -> Option<&mut SubGizmo> {
         // If mode is overridden, assume we only have that mode, and choose it.
         if self.config.mode_override.is_some() {
@@ -620,6 +646,11 @@ impl Gizmo {
 pub struct GizmoInteraction {
     /// Current cursor position in window coordinates.
     pub cursor_pos: (f32, f32),
+    /// Whether the gizmo is hovered this frame.
+    /// Some other UI element might be covering the gizmo,
+    /// and in such case you may not want the gizmo to be
+    /// interactable.
+    pub hovered: bool,
     /// Whether dragging was started this frame.
     /// Usually this is set to true if the primary mouse
     /// button was just pressed.

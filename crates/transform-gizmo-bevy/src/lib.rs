@@ -30,25 +30,31 @@
 
 use bevy_app::prelude::*;
 use bevy_asset::{AssetApp, Assets};
+use bevy_camera::Camera;
 use bevy_ecs::prelude::*;
 use bevy_input::prelude::*;
 use bevy_math::{DQuat, DVec3, Vec2};
-use bevy_render::prelude::*;
+use bevy_picking::hover::HoverMap;
+use bevy_platform::collections::HashMap;
 use bevy_transform::prelude::*;
-use bevy_utils::HashMap;
 use bevy_window::{PrimaryWindow, Window};
+use mouse_interact::MouseGizmoInteractionPlugin;
+use picking::TransformGizmoPickingPlugin;
 use uuid::Uuid;
 
 use render::{DrawDataHandles, TransformGizmoRenderPlugin};
 use transform_gizmo::config::{
-    GizmoModeKind, TransformPivotPoint, DEFAULT_SNAP_ANGLE, DEFAULT_SNAP_DISTANCE,
-    DEFAULT_SNAP_SCALE,
+    DEFAULT_SNAP_ANGLE, DEFAULT_SNAP_DISTANCE, DEFAULT_SNAP_SCALE, GizmoModeKind,
+    TransformPivotPoint,
 };
 pub use transform_gizmo::{
+    GizmoConfig,
     math::{Pos2, Rect},
-    GizmoConfig, *,
+    *,
 };
 
+pub mod mouse_interact;
+pub mod picking;
 pub mod prelude;
 
 mod render;
@@ -66,11 +72,18 @@ impl Plugin for TransformGizmoPlugin {
         app.init_asset::<render::GizmoDrawData>()
             .init_resource::<GizmoOptions>()
             .init_resource::<GizmoStorage>()
+            .add_message::<GizmoDragStarted>()
+            .add_message::<GizmoDragging>()
             .add_plugins(TransformGizmoRenderPlugin)
             .add_systems(
                 Last,
                 (handle_hotkeys, update_gizmos, draw_gizmos, cleanup_old_data).chain(),
             );
+
+        #[cfg(feature = "gizmo_picking_backend")]
+        app.add_plugins(TransformGizmoPickingPlugin);
+        #[cfg(feature = "mouse_interaction")]
+        app.add_plugins(MouseGizmoInteractionPlugin);
     }
 }
 
@@ -251,8 +264,6 @@ fn handle_hotkeys(
     // For example, X would force X axis, but Shift-X would force Y and Z axes.
     let invert_modifier = keyboard_input.pressed(KeyCode::ShiftLeft);
 
-    let mode_override = &mut gizmo_options.mode_override;
-
     let x_hotkey_pressed = hotkeys
         .toggle_x
         .is_some_and(|key| keyboard_input.just_pressed(key));
@@ -302,7 +313,7 @@ fn handle_hotkeys(
 
     // If we do not have any mode overridden at this point, do not force the axes either.
     // This means you will have to first choose the mode and only then choose the axes.
-    if mode_override.is_none() {
+    if gizmo_options.mode_override.is_none() {
         axes.clear();
     }
 
@@ -320,7 +331,11 @@ fn handle_hotkeys(
     // and which hotkey we just pressed, if any.
     let mode_kind = if rotate_hotkey_pressed {
         // Rotation hotkey toggles between arcball and normal rotation
-        if mode_override.filter(GizmoMode::is_rotate).is_some() {
+        if gizmo_options
+            .mode_override
+            .filter(GizmoMode::is_rotate)
+            .is_some()
+        {
             Some(GizmoModeKind::Arcball)
         } else {
             Some(GizmoModeKind::Rotate)
@@ -330,24 +345,20 @@ fn handle_hotkeys(
     } else if scale_hotkey_pressed {
         Some(GizmoModeKind::Scale)
     } else {
-        mode_override.map(|mode| mode.kind())
+        gizmo_options.mode_override.map(|mode| mode.kind())
     };
 
-    *mode_override = mode_kind.and_then(|kind| {
-        // Find a mode that matches chosen axes and mode kind.
-        GizmoMode::all_from_axes(*axes)
-            .iter()
-            .find(|mode| mode.kind() == kind)
-            .or({
-                // If nothing matches, choose the default mode.
-                Some(match kind {
-                    GizmoModeKind::Rotate => GizmoMode::RotateView,
-                    GizmoModeKind::Translate => GizmoMode::TranslateView,
-                    GizmoModeKind::Scale => GizmoMode::ScaleUniform,
-                    GizmoModeKind::Arcball => GizmoMode::Arcball,
-                })
-            })
-    });
+    if let Some(kind) = mode_kind {
+        gizmo_options.mode_override = GizmoMode::from_kind_and_axes(kind, *axes)
+            .filter(|mode| gizmo_options.gizmo_modes.contains(*mode))
+            .or_else(|| {
+                GizmoMode::all_from_kind(kind)
+                    .iter()
+                    .find(|mode| gizmo_options.gizmo_modes.contains(*mode))
+            });
+    } else {
+        gizmo_options.mode_override = None;
+    }
 
     // Check if gizmo should be deactivated
     if (hotkeys.mouse_click_deactivates
@@ -356,22 +367,29 @@ fn handle_hotkeys(
             .deactivate_gizmo
             .is_some_and(|key| keyboard_input.just_pressed(key))
     {
-        *mode_override = None;
+        gizmo_options.mode_override = None;
     }
 }
+
+#[derive(Debug, Message, Default)]
+pub struct GizmoDragStarted;
+#[derive(Debug, Message, Default)]
+pub struct GizmoDragging;
 
 #[allow(clippy::too_many_arguments)]
 fn update_gizmos(
     q_window: Query<&Window, With<PrimaryWindow>>,
     q_gizmo_camera: Query<(&Camera, &GlobalTransform), With<GizmoCamera>>,
-    mut q_targets: Query<(Entity, &mut Transform, &mut GlobalTransform, &mut GizmoTarget), Without<GizmoCamera>>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    mut q_targets: Query<(Entity, &mut Transform, &mut GizmoTarget), Without<GizmoCamera>>,
+    mut drag_started: MessageReader<GizmoDragStarted>,
+    mut dragging: MessageReader<GizmoDragging>,
     gizmo_options: Res<GizmoOptions>,
     mut gizmo_storage: ResMut<GizmoStorage>,
     mut last_cursor_pos: Local<Vec2>,
     mut last_scaled_cursor_pos: Local<Vec2>,
+    #[cfg(feature = "gizmo_picking_backend")] hover_map: Res<HoverMap>,
 ) {
-    let Ok(window) = q_window.get_single() else {
+    let Ok(window) = q_window.single() else {
         // No primary window found.
         return;
     };
@@ -424,7 +442,7 @@ fn update_gizmos(
 
     let projection_matrix = camera.clip_from_view();
 
-    let view_matrix = camera_transform.compute_matrix().inverse();
+    let view_matrix = camera_transform.to_matrix().inverse();
 
     let mut snap_angle = gizmo_options.snap_angle;
     let mut snap_distance = gizmo_options.snap_distance;
@@ -452,19 +470,30 @@ fn update_gizmos(
         pixels_per_point: scale_factor,
     };
 
+    #[cfg(feature = "gizmo_picking_backend")]
+    // The gizmo picking backend sends hits to the entity the gizmo is targeting.
+    // We check for those entities in the hover map to.
+    let any_gizmo_hovered = q_targets
+        .iter()
+        .any(|(entity, ..)| hover_map.iter().any(|(_, map)| map.contains_key(&entity)));
+    #[cfg(not(feature = "gizmo_picking_backend"))]
+    let any_gizmo_hovered = true;
+
+    let hovered = any_gizmo_hovered || gizmo_options.mode_override.is_some();
+
     let gizmo_interaction = GizmoInteraction {
         cursor_pos: (cursor_pos.x, cursor_pos.y),
-        drag_started: mouse.just_pressed(MouseButton::Left),
-        dragging: mouse.any_pressed([MouseButton::Left]),
+        hovered,
+        drag_started: drag_started.read().len() > 0,
+        dragging: dragging.read().len() > 0,
     };
 
     let mut target_entities: Vec<Entity> = vec![];
-    let mut target_transforms: Vec<(Transform, Transform)> = vec![];
+    let mut target_transforms: Vec<Transform> = vec![];
 
-    for (entity, mut target_transform, target_global_transform, mut gizmo_target) in &mut q_targets {
-        let target_global_transform = target_global_transform.compute_transform();
+    for (entity, mut target_transform, mut gizmo_target) in &mut q_targets {
         target_entities.push(entity);
-        target_transforms.push((*target_transform, target_global_transform));
+        target_transforms.push(*target_transform);
 
         if gizmo_options.group_targets {
             gizmo_storage
@@ -490,8 +519,8 @@ fn update_gizmos(
         let gizmo_result = gizmo.update(
             gizmo_interaction,
             &[math::Transform {
-                translation: target_global_transform.translation.as_dvec3().into(),
-                rotation: target_global_transform.rotation.as_dquat().into(),
+                translation: target_transform.translation.as_dvec3().into(),
+                rotation: target_transform.rotation.as_dquat().into(),
                 scale: target_transform.scale.as_dvec3().into(),
             }],
         );
@@ -501,16 +530,14 @@ fn update_gizmos(
         gizmo_target.is_active = gizmo_result.is_some();
         gizmo_target.is_focused = is_focused;
 
-        if let Some((gizmo_result, updated_targets)) = &gizmo_result {
+        if let Some((_, updated_targets)) = &gizmo_result {
             let Some(result_transform) = updated_targets.first() else {
                 bevy_log::warn!("No transform found in GizmoResult!");
                 continue;
             };
 
-            let to_local_rotation = target_transform.rotation * target_global_transform.rotation.inverse();
-            let rotation_delta = ( to_local_rotation * DQuat::from(result_transform.rotation).as_quat() ) * ( to_local_rotation * target_global_transform.rotation ).inverse();
-            target_transform.translation += to_local_rotation * ( DVec3::from(result_transform.translation).as_vec3() - target_global_transform.translation );
-            target_transform.rotation = rotation_delta * target_transform.rotation;
+            target_transform.translation = DVec3::from(result_transform.translation).as_vec3();
+            target_transform.rotation = DQuat::from(result_transform.rotation).as_quat();
             target_transform.scale = DVec3::from(result_transform.scale).as_vec3();
         }
 
@@ -526,9 +553,9 @@ fn update_gizmos(
             target_transforms
                 .iter()
                 .map(|transform| transform_gizmo::math::Transform {
-                    translation: transform.1.translation.as_dvec3().into(),
-                    rotation: transform.1.rotation.as_dquat().into(),
-                    scale: transform.0.scale.as_dvec3().into(),
+                    translation: transform.translation.as_dvec3().into(),
+                    rotation: transform.rotation.as_dquat().into(),
+                    scale: transform.scale.as_dvec3().into(),
                 })
                 .collect::<Vec<_>>()
                 .as_slice(),
@@ -536,9 +563,7 @@ fn update_gizmos(
 
         let is_focused = gizmo.is_focused();
 
-        for (i, (_, mut target_transform, target_global_transform, mut gizmo_target)) in q_targets.iter_mut().enumerate() {
-            let target_global_transform = target_global_transform.compute_transform();
-
+        for (i, (_, mut target_transform, mut gizmo_target)) in q_targets.iter_mut().enumerate() {
             gizmo_target.is_active = gizmo_result.is_some();
             gizmo_target.is_focused = is_focused;
 
@@ -548,10 +573,8 @@ fn update_gizmos(
                     continue;
                 };
 
-                let to_local_rotation = target_transform.rotation * target_global_transform.rotation.inverse();
-                let rotation_delta = ( to_local_rotation * DQuat::from(result_transform.rotation).as_quat() ) * ( to_local_rotation * target_global_transform.rotation ).inverse();
-                target_transform.translation += to_local_rotation * ( DVec3::from(result_transform.translation).as_vec3() - target_global_transform.translation );
-                target_transform.rotation = rotation_delta * target_transform.rotation;
+                target_transform.translation = DVec3::from(result_transform.translation).as_vec3();
+                target_transform.rotation = DQuat::from(result_transform.rotation).as_quat();
                 target_transform.scale = DVec3::from(result_transform.scale).as_vec3();
             }
 
@@ -572,17 +595,9 @@ fn draw_gizmos(
 
         let mut bevy_draw_data = render::GizmoDrawData::default();
 
-        let (asset, is_new_asset) = if let Some(handle) = draw_data_handles.handles.get(gizmo_uuid)
-        {
-            (draw_data_assets.get_mut(handle).unwrap(), false)
-        } else {
-            (&mut bevy_draw_data, true)
-        };
-
         let viewport = &gizmo.config().viewport;
 
-        asset.0.vertices.clear();
-        asset
+        bevy_draw_data
             .0
             .vertices
             .extend(draw_data.vertices.into_iter().map(|vert| {
@@ -592,13 +607,19 @@ fn draw_gizmos(
                 ]
             }));
 
-        asset.0.colors = draw_data.colors;
-        asset.0.indices = draw_data.indices;
+        bevy_draw_data.0.colors = draw_data.colors;
+        bevy_draw_data.0.indices = draw_data.indices;
 
-        if is_new_asset {
+        if let Some(handle) = draw_data_handles.handles.get(gizmo_uuid)
+            && let Some(mut asset) = draw_data_assets.get_mut(handle)
+        {
+            *asset = bevy_draw_data;
+        } else {
             let asset = draw_data_assets.add(bevy_draw_data);
 
-            draw_data_handles.handles.insert(*gizmo_uuid, asset.clone());
+            draw_data_handles
+                .handles
+                .insert(*gizmo_uuid, asset.clone().into());
         }
     }
 }

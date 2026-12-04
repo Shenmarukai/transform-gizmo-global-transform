@@ -29,12 +29,12 @@ impl Default for PanOrbitCamera {
 
 fn update_camera(
     window_q: Query<&Window>,
-    mut ev_motion: EventReader<MouseMotion>,
-    mut ev_scroll: EventReader<MouseWheel>,
+    mut ev_motion: MessageReader<MouseMotion>,
+    mut ev_scroll: MessageReader<MouseWheel>,
     input_mouse: Res<ButtonInput<MouseButton>>,
     mut query: Query<(&mut PanOrbitCamera, &mut Transform, &Projection)>,
-) {
-    let window = window_q.single();
+) -> Result {
+    let window = window_q.single()?;
     // change input mapping for orbit and panning here
     let orbit_button = MouseButton::Right;
     let pan_button = MouseButton::Middle;
@@ -84,11 +84,7 @@ fn update_camera(
             any = true;
             let delta_x = {
                 let delta = rotation_move.x / window.x * std::f32::consts::PI * 2.0;
-                if pan_orbit.upside_down {
-                    -delta
-                } else {
-                    delta
-                }
+                if pan_orbit.upside_down { -delta } else { delta }
             };
             let delta_y = rotation_move.y / window.y * std::f32::consts::PI;
             let yaw = Quat::from_rotation_y(-delta_x);
@@ -122,4 +118,6 @@ fn update_camera(
     }
 
     ev_motion.clear();
+
+    Ok(())
 }

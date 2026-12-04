@@ -3,10 +3,10 @@ use std::ops::{Deref, DerefMut};
 pub use ecolor::Color32;
 
 use emath::Rect;
-use enumset::{enum_set, EnumSet, EnumSetType};
+use enumset::{EnumSet, EnumSetType, enum_set};
 
 use crate::math::{
-    screen_to_world, world_to_screen, DMat4, DQuat, DVec3, DVec4, Transform, Vec4Swizzles,
+    DMat4, DQuat, DVec3, DVec4, Transform, Vec4Swizzles, screen_to_world, world_to_screen,
 };
 
 /// The default snapping distance for rotation in radians
@@ -93,19 +93,7 @@ impl GizmoConfig {
 
     /// Transform orientation of the gizmo
     pub(crate) fn orientation(&self) -> GizmoOrientation {
-        if self.is_scaling() {
-            // Scaling currently only works in local orientation,
-            // so the configured orientation is ignored.
-            GizmoOrientation::Local
-        } else {
-            self.orientation
-        }
-    }
-
-    /// Whether the config includes any scaling modes
-    fn is_scaling(&self) -> bool {
-        (self.mode_override.is_none() && !self.modes.is_disjoint(GizmoMode::all_scale()))
-            || self.mode_override.filter(GizmoMode::is_scale).is_some()
+        self.orientation
     }
 
     /// Whether the modes have changed, compared to given other config
@@ -162,7 +150,18 @@ impl PreparedGizmoConfig {
         let view_projection = projection_matrix * view_matrix;
 
         let left_handed = if projection_matrix.z_axis.w == 0.0 {
-            projection_matrix.z_axis.z > 0.0
+            // A positive Z scale normally indicates left-handed coords,
+            // but some engines (e.g. Bevy) swap near/far for reverse-Z depth, which
+            // also flips the Z scale sign while remaining right-handed.
+            // Disambiguate by checking the view matrix's actual handedness.
+            if projection_matrix.z_axis.z > 0.0 {
+                let vx = view_matrix.x_axis.xyz();
+                let vy = view_matrix.y_axis.xyz();
+                let vz = view_matrix.z_axis.xyz();
+                vx.cross(vy).dot(vz) < 0.0
+            } else {
+                false
+            }
         } else {
             projection_matrix.z_axis.w > 0.0
         };
@@ -246,14 +245,16 @@ impl PreparedGizmoConfig {
 /// Operation mode of a gizmo.
 #[derive(Debug, EnumSetType, Hash)]
 pub enum GizmoMode {
+    /// Rotate around the view forward axis
+    RotateView,
     /// Rotate around the X axis
     RotateX,
     /// Rotate around the Y axis
     RotateY,
     /// Rotate around the Z axis
     RotateZ,
-    /// Rotate around the view forward axis
-    RotateView,
+    /// Translate along the view forward axis
+    TranslateView,
     /// Translate along the X axis
     TranslateX,
     /// Translate along the Y axis
@@ -266,8 +267,8 @@ pub enum GizmoMode {
     TranslateXZ,
     /// Translate along the YZ plane
     TranslateYZ,
-    /// Translate along the view forward axis
-    TranslateView,
+    /// Scale uniformly in all directions
+    ScaleUniform,
     /// Scale along the X axis
     ScaleX,
     /// Scale along the Y axis
@@ -280,8 +281,6 @@ pub enum GizmoMode {
     ScaleXZ,
     /// Scale along the YZ plane
     ScaleYZ,
-    /// Scale uniformly in all directions
-    ScaleUniform,
     /// Rotate using an arcball (trackball)
     Arcball,
 }
@@ -397,6 +396,19 @@ impl GizmoMode {
             | Self::ScaleUniform => GizmoModeKind::Scale,
             Self::Arcball => GizmoModeKind::Arcball,
         }
+    }
+
+    pub fn all_from_kind(kind: GizmoModeKind) -> EnumSet<Self> {
+        EnumSet::<Self>::all()
+            .iter()
+            .filter(|mode| mode.kind() == kind)
+            .collect()
+    }
+
+    pub fn from_kind_and_axes(kind: GizmoModeKind, axes: EnumSet<GizmoDirection>) -> Option<Self> {
+        EnumSet::<Self>::all()
+            .iter()
+            .find(|mode| mode.kind() == kind && mode.axes() == axes)
     }
 }
 

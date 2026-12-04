@@ -1,20 +1,22 @@
 use bevy_app::{App, Plugin};
-use bevy_asset::{load_internal_asset, Asset, Handle};
-use bevy_core_pipeline::core_3d::{Transparent3d, CORE_3D_DEPTH_FORMAT};
-use bevy_core_pipeline::prepass::{
-    DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass,
-};
+use bevy_asset::{Asset, AssetId, Handle, RenderAssetUsages, load_internal_asset, uuid_handle};
+use bevy_camera::visibility::RenderLayers;
+use bevy_core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, Transparent3d, TransparentSortingInfo3d};
+use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::ROQueryItem;
-use bevy_ecs::system::lifetimeless::{Read, SRes};
 use bevy_ecs::system::SystemParamItem;
-use bevy_pbr::{MeshPipeline, MeshPipelineKey, SetMeshViewBindGroup};
-use bevy_reflect::TypePath;
-use bevy_render::mesh::PrimitiveTopology;
+use bevy_ecs::system::lifetimeless::{Read, SRes};
+use bevy_mesh::{PrimitiveTopology, VertexBufferLayout};
+use bevy_pbr::{
+    MeshPipeline, MeshPipelineKey, MeshPipelineSystems, SetMeshViewBindGroup, ViewKeyCache,
+};
+use bevy_platform::collections::{HashMap, HashSet};
+use bevy_reflect::{Reflect, TypePath};
+use bevy_render::extract_component::ExtractComponent;
 use bevy_render::prelude::*;
 use bevy_render::render_asset::{
-    prepare_assets, PrepareAssetError, RenderAsset, RenderAssetPlugin, RenderAssetUsages,
-    RenderAssets,
+    PrepareAssetError, RenderAsset, RenderAssetPlugin, RenderAssets, prepare_assets,
 };
 use bevy_render::render_phase::{
     AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex, RenderCommand,
@@ -24,18 +26,18 @@ use bevy_render::render_resource::{
     BlendState, Buffer, BufferInitDescriptor, BufferUsages, ColorTargetState, ColorWrites,
     CompareFunction, DepthBiasState, DepthStencilState, FragmentState, IndexFormat,
     MultisampleState, PipelineCache, PrimitiveState, RenderPipelineDescriptor,
-    SpecializedRenderPipeline, SpecializedRenderPipelines, StencilState, TextureFormat,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
+    SpecializedRenderPipeline, SpecializedRenderPipelines, StencilState, VertexAttribute,
+    VertexFormat, VertexState, VertexStepMode,
 };
 use bevy_render::renderer::RenderDevice;
-use bevy_render::texture::BevyDefault;
-use bevy_render::view::{ExtractedView, RenderLayers, ViewTarget};
-use bevy_render::{Extract, Render, RenderApp, RenderSet};
-use bevy_utils::{HashMap, HashSet};
+use bevy_render::sync_world::TemporaryRenderEntity;
+use bevy_render::view::ExtractedView;
+use bevy_render::{Extract, Render, RenderApp, RenderStartup, RenderSystems};
+use bevy_shader::Shader;
 use bytemuck::cast_slice;
 use uuid::Uuid;
 
-const GIZMO_SHADER_HANDLE: Handle<Shader> = Handle::weak_from_u128(7414812681337026784);
+const GIZMO_SHADER_HANDLE: Handle<Shader> = uuid_handle!("e44be110-cb2b-4a8d-9c0c-965424e6a633");
 
 pub(crate) struct TransformGizmoRenderPlugin;
 
@@ -43,7 +45,8 @@ impl Plugin for TransformGizmoRenderPlugin {
     fn build(&self, app: &mut App) {
         load_internal_asset!(app, GIZMO_SHADER_HANDLE, "gizmo.wgsl", Shader::from_wgsl);
 
-        app.init_resource::<DrawDataHandles>()
+        app.register_type::<DrawDataHandles>()
+            .init_resource::<DrawDataHandles>()
             .add_plugins(RenderAssetPlugin::<GizmoBuffers>::default());
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -54,9 +57,13 @@ impl Plugin for TransformGizmoRenderPlugin {
             .add_render_command::<Transparent3d, DrawGizmo>()
             .init_resource::<SpecializedRenderPipelines<TransformGizmoPipeline>>()
             .add_systems(
+                RenderStartup,
+                init_transform_gizmo_pipeline.after(MeshPipelineSystems),
+            )
+            .add_systems(
                 Render,
                 queue_transform_gizmos
-                    .in_set(RenderSet::Queue)
+                    .in_set(RenderSystems::Queue)
                     .after(prepare_assets::<GizmoBuffers>),
             );
     }
@@ -66,26 +73,54 @@ impl Plugin for TransformGizmoRenderPlugin {
             return;
         };
 
-        render_app
-            .add_systems(ExtractSchedule, extract_gizmo_data)
-            .init_resource::<TransformGizmoPipeline>();
+        render_app.add_systems(ExtractSchedule, extract_gizmo_data);
     }
 }
 
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Reflect)]
+#[reflect(Resource)]
 pub(crate) struct DrawDataHandles {
-    pub(crate) handles: HashMap<Uuid, Handle<GizmoDrawData>>,
+    pub(crate) handles: HashMap<Uuid, GizmoDrawDataHandle>,
+}
+
+#[derive(
+    Component,
+    Default,
+    Clone,
+    Debug,
+    Deref,
+    DerefMut,
+    Reflect,
+    PartialEq,
+    Eq,
+    ExtractComponent,
+    Hash,
+)]
+#[reflect(Component)]
+pub(crate) struct GizmoDrawDataHandle(pub(crate) Handle<GizmoDrawData>);
+
+impl From<Handle<GizmoDrawData>> for GizmoDrawDataHandle {
+    fn from(handle: Handle<GizmoDrawData>) -> Self {
+        Self(handle)
+    }
+}
+
+impl From<GizmoDrawDataHandle> for AssetId<GizmoDrawData> {
+    fn from(handle: GizmoDrawDataHandle) -> Self {
+        handle.0.id()
+    }
+}
+impl From<&GizmoDrawDataHandle> for AssetId<GizmoDrawData> {
+    fn from(handle: &GizmoDrawDataHandle) -> Self {
+        handle.0.id()
+    }
 }
 
 fn extract_gizmo_data(mut commands: Commands, handles: Extract<Res<DrawDataHandles>>) {
-    let handle_weak_refs = handles
-        .handles
-        .values()
-        .map(|handle| handle.clone_weak())
-        .collect::<HashSet<_>>();
+    let handle_refs = handles.handles.values().cloned().collect::<HashSet<_>>();
 
-    for handle in handle_weak_refs {
-        commands.spawn((handle,));
+    for handle in handle_refs {
+        commands.spawn((handle, TemporaryRenderEntity));
     }
 }
 
@@ -110,8 +145,10 @@ impl RenderAsset for GizmoBuffers {
 
     fn prepare_asset(
         source_asset: Self::SourceAsset,
+        _: AssetId<Self::SourceAsset>,
         render_device: &mut SystemParamItem<Self::Param>,
-    ) -> Result<Self, PrepareAssetError<Self::SourceAsset>> {
+        _: Option<&Self>,
+    ) -> std::result::Result<Self, PrepareAssetError<Self::SourceAsset>> {
         let position_buffer_data = cast_slice(&source_asset.0.vertices);
         let position_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
             usage: BufferUsages::VERTEX,
@@ -146,30 +183,32 @@ struct DrawTransformGizmo;
 
 impl<P: PhaseItem> RenderCommand<P> for DrawTransformGizmo {
     type ViewQuery = ();
-    type ItemQuery = Read<Handle<GizmoDrawData>>;
+    type ItemQuery = Read<GizmoDrawDataHandle>;
     type Param = SRes<RenderAssets<GizmoBuffers>>;
 
     #[inline]
     fn render<'w>(
         _item: &P,
-        _view: ROQueryItem<'w, Self::ViewQuery>,
-        handle: Option<ROQueryItem<'w, Self::ItemQuery>>,
+        _view: ROQueryItem<'w, '_, Self::ViewQuery>,
+        handle: Option<ROQueryItem<'w, '_, Self::ItemQuery>>,
         gizmos: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some(handle) = handle else {
-            return RenderCommandResult::Failure;
+            return RenderCommandResult::Failure("No GizmoDrawDataHandle component found");
         };
 
         let Some(gizmo) = gizmos.into_inner().get(handle) else {
-            return RenderCommandResult::Failure;
+            return RenderCommandResult::Failure("No GizmoDrawDataHandle inner found");
         };
 
-        pass.set_index_buffer(gizmo.index_buffer.slice(..), 0, IndexFormat::Uint32);
-        pass.set_vertex_buffer(0, gizmo.position_buffer.slice(..));
-        pass.set_vertex_buffer(1, gizmo.color_buffer.slice(..));
+        if gizmo.index_buffer.size() > 0 {
+            pass.set_index_buffer(gizmo.index_buffer.slice(..), IndexFormat::Uint32);
+            pass.set_vertex_buffer(0, gizmo.position_buffer.slice(..));
+            pass.set_vertex_buffer(1, gizmo.color_buffer.slice(..));
 
-        pass.draw_indexed(0..gizmo.index_count, 0, 0..1);
+            pass.draw_indexed(0..gizmo.index_count, 0, 0..1);
+        }
 
         RenderCommandResult::Success
     }
@@ -180,12 +219,10 @@ struct TransformGizmoPipeline {
     mesh_pipeline: MeshPipeline,
 }
 
-impl FromWorld for TransformGizmoPipeline {
-    fn from_world(render_world: &mut World) -> Self {
-        Self {
-            mesh_pipeline: render_world.resource::<MeshPipeline>().clone(),
-        }
-    }
+fn init_transform_gizmo_pipeline(mut commands: Commands, mesh_pipeline: Res<MeshPipeline>) {
+    commands.insert_resource(TransformGizmoPipeline {
+        mesh_pipeline: mesh_pipeline.clone(),
+    });
 }
 
 #[derive(PartialEq, Eq, Hash, Clone)]
@@ -199,30 +236,29 @@ impl SpecializedRenderPipeline for TransformGizmoPipeline {
 
     fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
         let mut shader_defs = vec![
-            #[cfg(feature = "webgl")]
-            "SIXTEEN_BYTE_ALIGNMENT".into(),
+            // TODO: When is this flag actually used?
+            // #[cfg(feature = "webgl")]
+            // "SIXTEEN_BYTE_ALIGNMENT".into(),
         ];
 
         if key.perspective {
             shader_defs.push("PERSPECTIVE".into());
         }
 
-        let format = if key.view_key.contains(MeshPipelineKey::HDR) {
-            ViewTarget::TEXTURE_FORMAT_HDR
-        } else {
-            TextureFormat::bevy_default()
-        };
+        let format = key.view_key.target_format();
 
         let view_layout = self
             .mesh_pipeline
             .get_view_layout(key.view_key.into())
             .clone();
+        let layout = vec![view_layout.main_layout.clone()];
 
         RenderPipelineDescriptor {
             label: Some("TransformGizmo Pipeline".into()),
+            zero_initialize_workgroup_memory: true, // ?
             vertex: VertexState {
                 shader: GIZMO_SHADER_HANDLE,
-                entry_point: "vertex".into(),
+                entry_point: Some("vertex".into()),
                 shader_defs: shader_defs.clone(),
                 buffers: vec![
                     VertexBufferLayout {
@@ -248,14 +284,14 @@ impl SpecializedRenderPipeline for TransformGizmoPipeline {
             fragment: Some(FragmentState {
                 shader: GIZMO_SHADER_HANDLE,
                 shader_defs,
-                entry_point: "fragment".into(),
+                entry_point: Some("fragment".into()),
                 targets: vec![Some(ColorTargetState {
                     format,
                     blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: ColorWrites::ALL,
                 })],
             }),
-            layout: vec![view_layout],
+            layout,
             primitive: PrimitiveState {
                 topology: PrimitiveTopology::TriangleList,
                 cull_mode: None,
@@ -263,8 +299,8 @@ impl SpecializedRenderPipeline for TransformGizmoPipeline {
             },
             depth_stencil: Some(DepthStencilState {
                 format: CORE_3D_DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: CompareFunction::Always,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::Always),
                 stencil: StencilState::default(),
                 bias: DepthBiasState::default(),
             }),
@@ -273,7 +309,7 @@ impl SpecializedRenderPipeline for TransformGizmoPipeline {
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
-            push_constant_ranges: vec![],
+            immediate_size: 0,
         }
     }
 }
@@ -286,56 +322,25 @@ fn queue_transform_gizmos(
     pipeline: Res<TransformGizmoPipeline>,
     mut pipelines: ResMut<SpecializedRenderPipelines<TransformGizmoPipeline>>,
     pipeline_cache: Res<PipelineCache>,
-    msaa: Res<Msaa>,
-    transform_gizmos: Query<(Entity, &Handle<GizmoDrawData>)>,
+    view_key_cache: Res<ViewKeyCache>,
+    transform_gizmos: Query<(Entity, &GizmoDrawDataHandle)>,
     transform_gizmo_assets: Res<RenderAssets<GizmoBuffers>>,
-    mut views: Query<(
-        Entity,
-        &ExtractedView,
-        Option<&RenderLayers>,
-        (
-            Has<NormalPrepass>,
-            Has<DepthPrepass>,
-            Has<MotionVectorPrepass>,
-            Has<DeferredPrepass>,
-        ),
-    )>,
+    views: Query<(Entity, &ExtractedView, Option<&RenderLayers>)>,
     mut transparent_render_phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
 ) {
     let draw_function = draw_functions.read().get_id::<DrawGizmo>().unwrap();
-
-    for (
-        view_entity,
-        view,
-        _render_layers,
-        (normal_prepass, depth_prepass, motion_vector_prepass, deferred_prepass),
-    ) in &mut views
-    {
-        let Some(transparent_phase) = transparent_render_phases.get_mut(&view_entity) else {
+    for (view_entity, view, _render_layers) in &views {
+        let Some(transparent_phase) = transparent_render_phases.get_mut(&view.retained_view_entity)
+        else {
             continue;
         };
 
-        let mut view_key = MeshPipelineKey::from_msaa_samples(msaa.samples())
-            | MeshPipelineKey::from_hdr(view.hdr);
-
-        if normal_prepass {
-            view_key |= MeshPipelineKey::NORMAL_PREPASS;
-        }
-
-        if depth_prepass {
-            view_key |= MeshPipelineKey::DEPTH_PREPASS;
-        }
-
-        if motion_vector_prepass {
-            view_key |= MeshPipelineKey::MOTION_VECTOR_PREPASS;
-        }
-
-        if deferred_prepass {
-            view_key |= MeshPipelineKey::DEFERRED_PREPASS;
-        }
+        let Some(&view_key) = view_key_cache.get(&view.retained_view_entity) else {
+            continue;
+        };
 
         for (entity, handle) in &transform_gizmos {
-            let Some(_) = transform_gizmo_assets.get(handle.id()) else {
+            let Some(_) = transform_gizmo_assets.get(handle.0.id()) else {
                 continue;
             };
 
@@ -348,13 +353,15 @@ fn queue_transform_gizmos(
                 },
             );
 
-            transparent_phase.add(Transparent3d {
-                entity,
+            transparent_phase.add_transient(Transparent3d {
+                sorting_info: TransparentSortingInfo3d::AlwaysOnTop,
+                entity: (entity, view_entity.into()),
                 draw_function,
                 pipeline,
                 distance: 0.,
                 batch_range: 0..1,
-                extra_index: PhaseItemExtraIndex::NONE,
+                extra_index: PhaseItemExtraIndex::None,
+                indexed: false,
             });
         }
     }

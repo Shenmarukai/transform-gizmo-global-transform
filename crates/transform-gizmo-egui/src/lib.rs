@@ -44,7 +44,7 @@
 //! ```
 //!
 //!
-use egui::{epaint::Vertex, Mesh, PointerButton, Pos2, Rgba, Ui};
+use egui::{Mesh, PointerButton, Pos2, Rgba, Sense, Ui, Vec2, epaint::Vertex};
 
 use transform_gizmo::math::Transform;
 pub use transform_gizmo::*;
@@ -55,7 +55,7 @@ pub trait GizmoExt {
     ///
     /// Returns result of the gizmo interaction.
     fn interact(&mut self, ui: &Ui, targets: &[Transform])
-        -> Option<(GizmoResult, Vec<Transform>)>;
+    -> Option<(GizmoResult, Vec<Transform>)>;
 }
 
 impl GizmoExt for Gizmo {
@@ -84,9 +84,17 @@ impl GizmoExt for Gizmo {
             ..*self.config()
         });
 
+        let interaction = ui.interact(
+            Rect::from_center_size(cursor_pos, Vec2::splat(1.0)),
+            ui.id().with("_interaction"),
+            Sense::click_and_drag(),
+        );
+        let hovered = interaction.hovered();
+
         let gizmo_result = self.update(
             GizmoInteraction {
                 cursor_pos: (cursor_pos.x, cursor_pos.y),
+                hovered,
                 drag_started: ui
                     .input(|input| input.pointer.button_pressed(PointerButton::Primary)),
                 dragging: ui.input(|input| input.pointer.button_down(PointerButton::Primary)),
@@ -96,7 +104,7 @@ impl GizmoExt for Gizmo {
 
         let draw_data = self.draw();
 
-        ui.painter().with_clip_rect(egui_viewport).add(Mesh {
+        egui::Painter::new(ui.ctx().clone(), ui.layer_id(), egui_viewport).add(Mesh {
             indices: draw_data.indices,
             vertices: draw_data
                 .vertices

@@ -1,10 +1,12 @@
 use bevy::prelude::*;
 use camera::PanOrbitCameraPlugin;
 use gui::GuiPlugin;
-use picking::PickingPlugin;
+use picking::GizmoPickingPlugin;
 use scene::ScenePlugin;
 use transform_gizmo_bevy::GizmoHotkeys;
+use transform_gizmo_bevy::TransformGizmoPlugin;
 
+use crate::grid::GridPlugin;
 use transform_gizmo_bevy::prelude::*;
 
 mod camera;
@@ -23,11 +25,12 @@ fn main() {
             }),
             ..default()
         }))
+        .add_plugins(GridPlugin)
         .add_plugins(GuiPlugin)
         .add_plugins(PanOrbitCameraPlugin)
         .add_plugins(ScenePlugin)
         .add_plugins(TransformGizmoPlugin)
-        .add_plugins(PickingPlugin)
+        .add_plugins(GizmoPickingPlugin)
         .insert_resource(GizmoOptions {
             hotkeys: Some(GizmoHotkeys::default()),
             ..default()
